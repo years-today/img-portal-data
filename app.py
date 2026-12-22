@@ -5,48 +5,50 @@ from flask_cors import CORS
 from waitress import serve  # Import Waitress
 
 import logging
-from logging.handlers import RotatingFileHandler
 
 app = Flask(__name__)
 CORS(app)
 
 # ---- logger stuff
-handler = RotatingFileHandler('logs/years-today.log', maxBytes=1000000, backupCount=5)
-formatter = logging.Formatter('%(asctime)s %(levelname)s: %(message)s [in %(pathname)s:%(lineno)d]')
-handler.setFormatter(formatter)
-handler.setLevel(logging.INFO)
-app.logger.addHandler(handler)
-
+# Flask's default handler writes to stderr, which Vercel shows in its runtime logs.
+# There is no log file because a hosted function has no lasting disk to keep one on.
 app.logger.setLevel(logging.INFO)
 app.logger.info('years.today startup')
 
-# ---- AWS stuff 
-from botocore.exceptions import ClientError
+# ---- MongoDB stuff
 from datetime import datetime, timezone
-import boto3
-from boto3.dynamodb.conditions import Key
-from boto3.dynamodb.conditions import Attr
+from threading import Lock
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 
 import os
 from dotenv import load_dotenv
 load_dotenv()
 
-AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID')
-AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY')
-AWS_DEFAULT_REGION = os.getenv('AWS_DEFAULT_REGION')
+MONGODB_URI = os.getenv('MONGODB_URI')
+MONGODB_DB_NAME = 'years_today'
+MONGODB_VIDEOS_COLLECTION = 'videos'
 
-dynamodb = boto3.resource(
-    'dynamodb',
-    aws_access_key_id = AWS_ACCESS_KEY_ID,
-    aws_secret_access_key = AWS_SECRET_ACCESS_KEY,
-    region_name = AWS_DEFAULT_REGION
-)
+mongo_client = None
+mongo_client_lock = Lock()
 
-# Initialize the DynamoDB resource
-dynamodb = boto3.resource('dynamodb')
+def get_videos_collection():
+    """
+    Return the videos collection, creating the MongoDB client on first use.
 
-# Specify your table
-table = dynamodb.Table('videos')
+    The client is created on first use, not at import time, so that a missing
+    or broken MONGODB_URI only fails the routes that need the database.
+    It is kept at module level so that all requests share one connection pool.
+    """
+    global mongo_client
+
+    with mongo_client_lock:
+        if mongo_client is None:
+            if not MONGODB_URI:
+                raise RuntimeError('MONGODB_URI is not set')
+            mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+
+    return mongo_client[MONGODB_DB_NAME][MONGODB_VIDEOS_COLLECTION]
 
 """
 Get today's videos
@@ -91,7 +93,7 @@ def get_videos_archive():
     return jsonify({"videos": videos_list})
 
 """
-Get archive videos
+Get videos published on today's month and day, in any year
 """
 @app.route("/api/videos/todaytest", methods=["GET"])
 def get_videos_today_test():
@@ -107,52 +109,39 @@ def get_videos_today_test():
 
 
         app.logger.info(f"Fetching videos for month-day: {month_day}")
-        
-        # 2. Build the FilterExpression using Attr
-        # Assuming datePublished is in ISO 8601 format: 'YYYY-MM-DDTHH:MM:SSZ'
-        # We extract '-MM-DD' to match any year
-        filter_expression = Attr('datePublished').contains(f'-{month_day}')
-        
-        # 3. Perform the Scan operation with the FilterExpression
-        response = table.scan(
-            FilterExpression=filter_expression
-        )
-        
-        items = response.get('Items', [])
-        app.logger.info(f"Number of items fetched in first scan: {len(items)}")
-        
-        # 4. Handle pagination if necessary
-        while 'LastEvaluatedKey' in response:
-            response = table.scan(
-                FilterExpression=filter_expression,
-                ExclusiveStartKey=response['LastEvaluatedKey']
-            )
-            fetched_items = response.get('Items', [])
-            items.extend(fetched_items)
-            app.logger.info(f"Number of items fetched in subsequent scan: {len(fetched_items)}")
-        
-        # 5. Transform the data to the desired format
+
+        # 2. Query MongoDB for the videos of this month and day
+        # Each video document has this shape:
+        #   _id           the YouTube video id
+        #   monthDay      'MM-DD' taken from datePublished, so one value matches any year
+        #   datePublished ISO 8601 string: 'YYYY-MM-DDTHH:MM:SSZ'
+        #   title, link, description, author, viewCount
+        items = list(get_videos_collection().find({"monthDay": month_day}))
+        app.logger.info(f"Number of items fetched: {len(items)}")
+
+        # 3. Transform the data to the desired format
         videos = []
         for item in items:
             video = {
                 "author": item.get('author', ''),
                 "datePublished": item.get('datePublished', ''),
                 "description": item.get('description', ''),
-                "id": item.get('videoId', ''),
+                "id": item.get('_id', ''),
                 "link": item.get('link', ''),
                 "title": item.get('title', ''),
                 "viewCount": str(item.get('viewCount', '0'))  # Convert to string as per API spec
             }
             videos.append(video)
-        
+
         app.logger.info(f"Total videos to return: {len(videos)}")
-        
-        # 6. Return the response
+
+        # 4. Return the response
         return jsonify({"videos": videos}), 200
 
-    except ClientError as e:
-        app.logger.error(f"DynamoDB ClientError: {e.response['Error']['Message']}")
-        return jsonify({"error": e.response['Error']['Message']}), 500
+    except PyMongoError as e:
+        # The driver's message names the cluster hosts, so it is logged but not returned
+        app.logger.error(f"MongoDB error: {str(e)}")
+        return jsonify({"error": "Database error"}), 500
     except Exception as e:
         app.logger.error(f"Unexpected error: {str(e)}")
         return jsonify({"error": str(e)}), 500

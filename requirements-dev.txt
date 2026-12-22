@@ -1,0 +1,9 @@
+# Everything needed to work on this repo locally: the API plus the notebooks.
+# Install with: pip install -r requirements-dev.txt
+-r requirements.txt
+
+# Notebooks
+google-api-python-client==2.204.1
+ipykernel==7.4.0
+numpy==2.5.5
+pandas==3.1.2
