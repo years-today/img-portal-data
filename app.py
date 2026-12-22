@@ -150,6 +150,23 @@ def get_videos_today_test():
 
     return jsonify({"videos": [to_api_video(item)]})
 
+"""
+Get a single video by its YouTube id, or 404 if it is not in the database
+The frontend uses this to show the details of a shared link
+Flask matches the fixed paths above first, so "today" and "archive" are never read as ids
+"""
+@app.route("/api/videos/<video_id>", methods=["GET"])
+def get_video_by_id(video_id):
+    item = get_videos_collection().find_one({"_id": video_id})
+
+    if item is None:
+        app.logger.info("No video for the requested id")
+        return jsonify({"error": "Video not found."}), 404
+
+    app.logger.info(f"Fetched one video by id: {item['_id']}")
+
+    return jsonify({"videos": [to_api_video(item)]})
+
 
 # Test route
 @app.route("/")
