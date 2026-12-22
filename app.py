@@ -1,6 +1,5 @@
 from flask import Flask, jsonify
 import os
-import json
 from flask_cors import CORS
 from waitress import serve  # Import Waitress
 
@@ -29,6 +28,9 @@ MONGODB_URI = os.getenv('MONGODB_URI')
 MONGODB_DB_NAME = 'years_today'
 MONGODB_VIDEOS_COLLECTION = 'videos'
 
+# The most videos any route returns in one response
+MAX_VIDEOS_PER_RESPONSE = 50
+
 mongo_client = None
 mongo_client_lock = Lock()
 
@@ -50,101 +52,103 @@ def get_videos_collection():
 
     return mongo_client[MONGODB_DB_NAME][MONGODB_VIDEOS_COLLECTION]
 
+# ---- helpers
+# Each video document in MongoDB has this shape:
+#   _id           the YouTube video id
+#   monthDay      'MM-DD' taken from datePublished, so one value matches any year
+#   datePublished ISO 8601 string: 'YYYY-MM-DDTHH:MM:SSZ'
+#   title, link, description, author, viewCount
+
+def get_today_month_day():
+    """
+    Return today's month and day in UTC, in the 'MM-DD' format of the monthDay field.
+    """
+    today = datetime.now(timezone.utc)
+    return today.strftime('%m-%d')
+
+def to_api_video(item):
+    """
+    Convert a MongoDB video document to the format the API returns.
+    """
+    return {
+        "author": item.get('author', ''),
+        "datePublished": item.get('datePublished', ''),
+        "description": item.get('description', ''),
+        "id": item.get('_id', ''),
+        "link": item.get('link', ''),
+        "title": item.get('title', ''),
+        "viewCount": str(item.get('viewCount', '0'))  # Convert to string as per API spec
+    }
+
+def sample_videos(match_filter, size):
+    """
+    Return up to `size` distinct videos, picked at random from the videos matching match_filter.
+    If fewer than `size` videos match, all of them are returned.
+    """
+    pipeline = [
+        {"$match": match_filter},
+        {"$sample": {"size": size}}
+    ]
+
+    videos = []
+    seen_ids = set()
+    for item in get_videos_collection().aggregate(pipeline):
+        # $sample can output the same document more than once, so repeats are skipped
+        if item['_id'] in seen_ids:
+            continue
+        seen_ids.add(item['_id'])
+        videos.append(to_api_video(item))
+
+    return videos
+
+@app.errorhandler(PyMongoError)
+def handle_database_error(error):
+    # The driver's message names the cluster hosts, so it is logged but not returned
+    app.logger.error(f"MongoDB error: {str(error)}")
+    return jsonify({"error": "Database error"}), 500
+
+# ---- routes
+
 """
-Get today's videos
+Get today's videos: all videos published on today's month and day in any year, up to 50
+If there are more than 50, a random 50 of them are returned
 """
 @app.route("/api/videos/today", methods=["GET"])
 def get_videos_today():
+    month_day = get_today_month_day()
 
-    # Path:
-    data_file_path = os.path.join("DB", "videos.json")
-    
-    if not os.path.exists(data_file_path):
-        return jsonify({"error": "No data available for today."}), 404
-    
-    with open(data_file_path, "r", encoding="utf-8") as f:
-        videos_list = json.load(f)  # This will be a list of dictionaries
+    videos = sample_videos({"monthDay": month_day}, MAX_VIDEOS_PER_RESPONSE)
+    app.logger.info(f"Fetched {len(videos)} videos for month-day: {month_day}")
 
-    print("fetch daily videos")
-    app.logger.info("Fetched daily videos")
-    
-    # Wrap a dict
-    return jsonify({"videos": videos_list})
+    return jsonify({"videos": videos})
 
 """
-Get archive videos
+Get archive videos: a batch of up to 50 distinct videos picked at random from all videos
 """
 @app.route("/api/videos/archive", methods=["GET"])
 def get_videos_archive():
+    videos = sample_videos({}, MAX_VIDEOS_PER_RESPONSE)
+    app.logger.info(f"Fetched {len(videos)} archive videos")
 
-    # Path:
-    data_file_path = os.path.join("DB", "old_videos.json")
-    
-    if not os.path.exists(data_file_path):
-        return jsonify({"error": "No archive data available."}), 404
-    
-    with open(data_file_path, "r", encoding="utf-8") as f:
-        videos_list = json.load(f)  # This will be a list of dictionaries
-
-    print("fetch archive vids")
-    app.logger.info("Fetched archive videos")
-    
-    # Wrap a dict
-    return jsonify({"videos": videos_list})
+    return jsonify({"videos": videos})
 
 """
-Get videos published on today's month and day, in any year
+Get a single video published on today's month and day in any year, or 404 if there is none
+This route is for testing
 """
 @app.route("/api/videos/todaytest", methods=["GET"])
 def get_videos_today_test():
-    try:
-        # 1. Determine today's month and day in UTC
-        today = datetime.now(timezone.utc)
-        month_day = today.strftime('%m-%d')  # Format: 'MM-DD'
+    month_day = get_today_month_day()
 
-        # Tests:
-        # print(type(month_day))
-        # print(month_day)
-        # month_day = '11-11'
+    item = get_videos_collection().find_one({"monthDay": month_day})
 
+    if item is None:
+        app.logger.info(f"No video for month-day: {month_day}")
+        return jsonify({"error": "No video available for today."}), 404
 
-        app.logger.info(f"Fetching videos for month-day: {month_day}")
+    app.logger.info(f"Fetched one video for month-day: {month_day}")
 
-        # 2. Query MongoDB for the videos of this month and day
-        # Each video document has this shape:
-        #   _id           the YouTube video id
-        #   monthDay      'MM-DD' taken from datePublished, so one value matches any year
-        #   datePublished ISO 8601 string: 'YYYY-MM-DDTHH:MM:SSZ'
-        #   title, link, description, author, viewCount
-        items = list(get_videos_collection().find({"monthDay": month_day}))
-        app.logger.info(f"Number of items fetched: {len(items)}")
-
-        # 3. Transform the data to the desired format
-        videos = []
-        for item in items:
-            video = {
-                "author": item.get('author', ''),
-                "datePublished": item.get('datePublished', ''),
-                "description": item.get('description', ''),
-                "id": item.get('_id', ''),
-                "link": item.get('link', ''),
-                "title": item.get('title', ''),
-                "viewCount": str(item.get('viewCount', '0'))  # Convert to string as per API spec
-            }
-            videos.append(video)
-
-        app.logger.info(f"Total videos to return: {len(videos)}")
-
-        # 4. Return the response
-        return jsonify({"videos": videos}), 200
-
-    except PyMongoError as e:
-        # The driver's message names the cluster hosts, so it is logged but not returned
-        app.logger.error(f"MongoDB error: {str(e)}")
-        return jsonify({"error": "Database error"}), 500
-    except Exception as e:
-        app.logger.error(f"Unexpected error: {str(e)}")
-        return jsonify({"error": str(e)}), 500
+    return jsonify({"videos": [to_api_video(item)]})
 
 
 # Test route
